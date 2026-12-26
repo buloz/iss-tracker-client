@@ -1,0 +1,29 @@
+# End-to-end test: wheretheiss.at stub -> Go server -> client.
+#   docker compose -f compose.e2e.yaml up --build --abort-on-container-exit --exit-code-from client
+# The exit code is the client's (0 = both endpoints answered correctly).
+services:
+  upstream-stub:
+    # Stands in for api.wheretheiss.at: fixed response, no network dependency, no rate limit.
+    image: busybox:1.37
+    command: ["httpd", "-f", "-p", "8000", "-h", "/www"]
+    volumes:
+      - ./e2e/stub:/www:ro
+
+  server:
+    # Built from GitHub. SERVER_REF selects a branch or tag to test.
+    build:
+      context: https://github.com/buloz/iss-tracker-server.git#${SERVER_REF:-main}
+    environment:
+      UPSTREAM_BASE_URL: http://upstream-stub:8000/position.json
+    depends_on:
+      - upstream-stub
+
+  client:
+    build: .
+    environment:
+      ISS_SERVER_URL: http://server:8080
+    # The server image is FROM scratch (no curl for a Docker healthcheck),
+    # so the client itself waits for /healthz to answer.
+    command: ["--retries", "20", "--retry-delay-ms", "500", "check"]
+    depends_on:
+      - server

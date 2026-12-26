@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.14"
+      - run: dart pub get
+      - name: Format
+        run: dart format --output=none --set-exit-if-changed .
+      - name: Analyze
+        run: dart analyze --fatal-infos
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.14"
+      - run: dart pub get
+      - name: Run tests with coverage
+        run: dart test --coverage=coverage
+      - name: Enforce coverage threshold
+        # Generated code (lib/src/gen) is excluded, like *.pb.go on the server.
+        run: |
+          dart pub global activate coverage
+          dart pub global run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --report-on=lib
+          awk -F'[:,]' -v min=80 '
+            /^SF:/ { gen = ($0 ~ /\/gen\//) }
+            /^LF:/ && !gen { total += $2 }
+            /^LH:/ && !gen { hit += $2 }
+            END {
+              pct = 100 * hit / total
+              printf "Coverage (excluding generated code): %.1f%% (threshold %d%%)\n", pct, min
+              if (pct < min) exit 1
+            }' coverage/lcov.info
+
+  proto-contract:
+    # Checks that the local copy of the contract matches the server's.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: buloz/iss-tracker-server
+          ref: main
+          path: server
+      - run: diff -u server/proto/iss/v1/position.proto proto/iss/v1/position.proto
+
+  e2e:
+    needs: [analyze, test, proto-contract]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Stub -> serveur -> client
+        run: docker compose -f compose.e2e.yaml up --build --abort-on-container-exit --exit-code-from client
+      - name: Logs
+        if: always()
+        run: docker compose -f compose.e2e.yaml logs
+
+  build-image:
+    needs: [e2e]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
